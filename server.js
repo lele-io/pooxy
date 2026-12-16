@@ -3,6 +3,8 @@
 // Set a password with the PASSWORD environment variable.
 
 const http = require('http');
+const net = require('net');
+const tls = require('tls');
 const crypto = require('crypto');
 const { URL } = require('url');
 
@@ -93,12 +95,56 @@ document.addEventListener('submit', function (e) {
   <a href="/" style="background:#4f7cff;color:#fff;padding:8px 12px;border-radius:8px;text-decoration:none">Proxy home</a>
 </div>`;
 
+// Script added to the top of every page: sends the page's own requests
+// (fetch, XHR, WebSocket) through the proxy instead of straight to the site.
+const HEAD_INJECT = `
+<script>
+(function () {
+  var BASE;
+  try { BASE = new URL(new URLSearchParams(location.search).get('url')); } catch (e) { return; }
+  function px(u) {
+    try {
+      u = String(u);
+      if (u.indexOf('/p?url=') === 0) return u;
+      var a = new URL(u, BASE);
+      if (a.origin === location.origin || !/^https?:$/.test(a.protocol)) return u;
+      return '/p?url=' + encodeURIComponent(a.href);
+    } catch (e) { return u; }
+  }
+  var of = window.fetch;
+  if (of) window.fetch = function (input, init) {
+    if (input instanceof Request) input = new Request(px(input.url), input);
+    else input = px(input);
+    return of.call(this, input, init);
+  };
+  var oo = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (m, u) {
+    arguments[1] = px(u);
+    return oo.apply(this, arguments);
+  };
+  var W = window.WebSocket;
+  if (W) {
+    var P = function (u, p) {
+      var a = new URL(String(u), BASE.href.replace(/^http/, 'ws'));
+      var url = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host +
+        '/ws?url=' + encodeURIComponent(a.href);
+      return p === undefined ? new W(url) : new W(url, p);
+    };
+    P.prototype = W.prototype;
+    P.CONNECTING = 0; P.OPEN = 1; P.CLOSING = 2; P.CLOSED = 3;
+    window.WebSocket = P;
+  }
+})();
+</script>`;
+
 function rewriteHtml(html, base) {
   html = html.replace(/\s(?:srcset|integrity)\s*=\s*(["']).*?\1/gi, '');
   html = html.replace(/<meta[^>]+http-equiv\s*=\s*["']?content-security-policy[^>]*>/gi, '');
   html = html.replace(/(\s(?:href|src|action|poster)\s*=\s*)(["'])(.*?)\2/gi,
     (m, pre, q, val) => pre + q + proxify(val, base) + q);
   html = rewriteCss(html, base);
+  if (/<head(\s[^>]*)?>/i.test(html)) html = html.replace(/<head(\s[^>]*)?>/i, (m) => m + HEAD_INJECT);
+  else html = HEAD_INJECT + html;
   if (/<\/body>/i.test(html)) return html.replace(/<\/body>/i, INJECT + '</body>');
   return html + INJECT;
 }
@@ -198,4 +244,36 @@ const server = http.createServer(async (req, res) => {
   send(res, 404, 'Not found');
 });
 
-server.listen(PORT, () => console.log('Web proxy running on port ' + PORT));
+// WebSocket connections (live games, chat): tunnel them to the real site.
+server.on('upgrade', (req, socket) => {
+  socket.on('error', () => socket.destroy());
+  const here = new URL(req.url, 'http://local');
+  if (here.pathname !== '/ws' || !loggedIn(req)) return socket.destroy();
+  let target;
+  try {
+    target = new URL(here.searchParams.get('url'));
+    if (!/^wss?:$/.test(target.protocol) || isPrivateHost(target.hostname)) throw new Error();
+  } catch {
+    return socket.destroy();
+  }
+  const secure = target.protocol === 'wss:';
+  const port = Number(target.port) || (secure ? 443 : 80);
+  const onConnect = () => {
+    const keep = ['sec-websocket-key', 'sec-websocket-version', 'sec-websocket-protocol',
+      'sec-websocket-extensions', 'user-agent'];
+    let head = `GET ${target.pathname}${target.search} HTTP/1.1\r\n` +
+      `Host: ${target.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+      `Origin: ${secure ? 'https' : 'http'}://${target.host}\r\n`;
+    keep.forEach((h) => { if (req.headers[h]) head += `${h}: ${req.headers[h]}\r\n`; });
+    upstream.write(head + '\r\n');
+    upstream.pipe(socket);
+    socket.pipe(upstream);
+  };
+  const upstream = secure
+    ? tls.connect({ host: target.hostname, port, servername: target.hostname }, onConnect)
+    : net.connect(port, target.hostname, onConnect);
+  upstream.on('error', () => socket.destroy());
+  socket.on('close', () => upstream.destroy());
+});
+
+server.listen(PORT,() => console.log('Web proxy running on port ' + PORT));
